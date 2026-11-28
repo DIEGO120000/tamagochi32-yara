@@ -133,15 +133,15 @@ enum EstadoTamagotchi {
 static EstadoTamagotchi estadoActual = CONFIGURACION;
 
 #if defined(ESP32)
-// Buttons mapping for ESP32-H2 SuperMini
-#define PIN_BTN_L 11   // K1 (Select / Left) -> Botón 2 (GPIO 11)
-#define PIN_BTN_M 12   // K2 (Confirm / Middle) -> Botón 3 (GPIO 12)
-#define PIN_BTN_R 13   // K3 (Cancel / Right) -> Botón 4 (GPIO 13)
-#define PIN_BTN_4 10   // K5 (Decrement / Fourth Button) -> Botón 1 (GPIO 10)
+// Pinout for ESP32-C6 Super Mini
+#define PIN_BTN_L 9    // K1 (Select / Left) -> Botón 2 (GPIO 9)
+#define PIN_BTN_M 18   // K2 (Confirm / Middle) -> Botón 3 (GPIO 18)
+#define PIN_BTN_R 19   // K3 (Cancel / Right) -> Botón 4 (GPIO 19)
+#define PIN_BTN_4 8    // K5 (Decrement / Fourth Button) -> Botón 1 (GPIO 8)
 #define PIN_BTN_RST 5  // K4 (Reset) (GPIO 5)
-#define PIN_BUZZER 3   // Buzzer (GPIO 3)
-#define PIN_SDA 22     // OLED SDA (GPIO 22)
-#define PIN_SCL 25     // OLED SCL (GPIO 25)
+#define PIN_BUZZER 20  // Buzzer (GPIO 20) - TEST temporal, GPIO 7 lo ocupa el SCL
+#define PIN_SDA 6      // OLED SDA (GPIO 6) - TEST
+#define PIN_SCL 7      // OLED SCL (GPIO 7) - TEST
 #define PIN_BATTERY 1  // Battery ADC (GPIO 1)
 #define BUZZER_CHANNEL 0
 #define TONE_CHANNEL 0
