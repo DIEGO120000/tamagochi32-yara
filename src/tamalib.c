@@ -20,6 +20,7 @@
 #include "tamalib.h"
 #include "hw.h"
 #include "cpu.h"
+#include "rom_recompiled.h"
 #include "hal.h"
 #include "config_fix.h"
 
@@ -92,7 +93,7 @@ void tamalib_step(void)
 		return;
 	}
 
-	if (cpu_step()) {
+	if (rom_recompiled_step()) {
 		exec_mode = EXEC_MODE_PAUSE;
 		step_depth = cpu_get_depth();
 	}  else {
@@ -153,7 +154,7 @@ void tamalib_mainloop_step_by_step(void)
     //tamalib_step();
 
     if (exec_mode == EXEC_MODE_RUN) {
-      if (cpu_step()) {
+      if (rom_recompiled_step()) {
         exec_mode = EXEC_MODE_PAUSE;
         step_depth = cpu_get_depth();
       }
