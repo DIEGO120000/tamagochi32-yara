@@ -113,7 +113,7 @@ U8G2_SSD1306_128X64_NONAME_2_HW_I2C display(U8G2_MIRROR);
 static bool display_enabled = false;
 
 // Variables y prototipos para la máquina de estados de inactividad (Modo Sleep)
-#define SLEEP_TIMEOUT_US 900000000ULL // 15 minutos de inactividad
+#define SLEEP_TIMEOUT_US 15000000ULL // 15 minutos de inactividad
 static bool screen_sleeping = false;
 static int64_t last_activity_us = 0;
 static bool discard_wake_button_until_release = false;
