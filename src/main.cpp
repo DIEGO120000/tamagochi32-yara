@@ -113,9 +113,10 @@ U8G2_SSD1306_128X64_NONAME_2_HW_I2C display(U8G2_MIRROR);
 static bool display_enabled = false;
 
 // Variables y prototipos para la máquina de estados de inactividad (Modo Sleep)
-#define SLEEP_TIMEOUT_MS 60000 // 60 segundos de inactividad para suspender la pantalla
+#define SLEEP_TIMEOUT_US 900000000ULL // 15 minutos de inactividad
 static bool screen_sleeping = false;
-static unsigned long last_activity_time = 0;
+static int64_t last_activity_us = 0;
+static bool discard_wake_button_until_release = false;
 static bool battery_screen_active = false;
 static unsigned long battery_screen_start_time = 0;
 static int battery_current_pct = 0;
@@ -137,11 +138,10 @@ static EstadoTamagotchi estadoActual = CONFIGURACION;
 
 #if defined(ESP32)
 // Pinout for ESP32-C6 Super Mini
-#define PIN_BTN_L 9    // K1 (Select / Left) -> Botón 2 (GPIO 9)
-#define PIN_BTN_M 18   // K2 (Confirm / Middle) -> Botón 3 (GPIO 18)
-#define PIN_BTN_R 19   // K3 (Cancel / Right) -> Botón 4 (GPIO 19)
-#define PIN_BTN_4 8    // K5 (Decrement / Fourth Button) -> Botón 1 (GPIO 8)
-#define PIN_BTN_RST 5  // K4 (Reset) (GPIO 5)
+#define PIN_BTN_L 9    // K4 (Select / Left)
+#define PIN_BTN_M 18   // K3 (Confirm / Middle)
+#define PIN_BTN_R 19   // K2 (Cancel / Right)
+#define PIN_BTN_4 14   // K1 (Pomodoro / Especial)
 #define PIN_BUZZER 20  // Buzzer (GPIO 20) - TEST temporal, GPIO 7 lo ocupa el SCL
 #define PIN_SDA 6      // OLED SDA (GPIO 6) - TEST
 #define PIN_SCL 7      // OLED SCL (GPIO 7) - TEST
@@ -222,7 +222,7 @@ void triggerEasterEgg1() {
     // Mantener expuesto en pantalla por 5 segundos en total (1s de audio + 4s adicionales)
     delay(4000);
   }
-  last_activity_time = millis();
+  last_activity_us = esp_timer_get_time();
 }
 
 #define image_83f04b_width 40
@@ -306,7 +306,7 @@ void triggerEasterEgg2() {
     // Mantener expuesto en pantalla por 5 segundos en total (1s de audio + 4s adicionales)
     delay(4000);
   }
-  last_activity_time = millis();
+  last_activity_us = esp_timer_get_time();
 }
 
 #define BITMAP3_WIDTH 40
@@ -361,7 +361,7 @@ void triggerEasterEgg3() {
     // Mantener expuesto en pantalla por 5 segundos en total
     delay(4000);
   }
-  last_activity_time = millis();
+  last_activity_us = esp_timer_get_time();
 }
 
 // ================== CẤU HÌNH CÁC NỐT NHẠC (Easter Egg 4) ==================
@@ -497,8 +497,7 @@ void triggerEasterEgg4() {
     esp32_noTone(PIN_BUZZER, TONE_CHANNEL);
 #endif
   }
-  
-  last_activity_time = millis();
+  last_activity_us = esp_timer_get_time();
 }
 
 void displayTama();
@@ -694,9 +693,6 @@ void update_pomodoro_timer() {
       last_beep_time = millis();
       esp32_tone(PIN_BUZZER, 4096, 50, TONE_CHANNEL); // Start the first beep immediately
       
-      if (screen_sleeping) {
-        wake_up_screen();
-      }
       displayTama();
       
       Serial.print(F("[Pomodoro] Transitioned from phase "));
@@ -720,7 +716,7 @@ void wake_up_screen() {
     }
     Serial.println(F("[SleepMode] Pantalla encendida (Wake-up)"));
   }
-  last_activity_time = millis();
+  last_activity_us = esp_timer_get_time();
 }
 
 void go_to_sleep() {
@@ -765,7 +761,11 @@ static void hal_sleep_until(timestamp_t ts)
 
 static timestamp_t hal_get_timestamp(void)
 {
+#if defined(ESP32)
+  return (timestamp_t)(esp_timer_get_time() / SPEED_DIVIDER);
+#else
   return millis() * (1000 / SPEED_DIVIDER);
+#endif
 }
 
 static void hal_update_screen(void)
@@ -813,8 +813,6 @@ static void hal_play_frequency(bool_t en)
 
   if (en)
   {
-    wake_up_screen();
-
 #if defined(ESP32)
     esp32_tone(PIN_BUZZER, current_freq, 500, BUZZER_CHANNEL);
 #else
@@ -982,13 +980,33 @@ static int hal_handler(void)
   bool raw_r = (digitalRead(PIN_BTN_R) == BUTTON_VOLTAGE_LEVEL_PRESSED); // GPIO 27
   bool raw_4 = (digitalRead(PIN_BTN_4) == BUTTON_VOLTAGE_LEVEL_PRESSED); // GPIO 33
 
-  // Registrar actividad por pulsación física
-  if (raw_l || raw_m || raw_r || raw_4) {
+  // Registrar actividad y consumir la pulsación que despierta la pantalla.
+  bool button_down = raw_l || raw_m || raw_r || raw_4;
+  if (button_down) {
+    last_activity_us = esp_timer_get_time();
     if (screen_sleeping) {
       wake_up_screen();
-    } else {
-      last_activity_time = millis();
+      discard_wake_button_until_release = true;
     }
+  }
+
+  if (discard_wake_button_until_release) {
+    debounced_l = raw_l;
+    debounced_m = raw_m;
+    debounced_r = raw_r;
+    debounced_4 = raw_4;
+    last_time_l = now;
+    last_time_m = now;
+    last_time_r = now;
+    last_time_4 = now;
+    prev_l = raw_l;
+    prev_m = raw_m;
+    prev_r = raw_r;
+    prev_4 = raw_4;
+    if (!button_down) {
+      discard_wake_button_until_release = false;
+    }
+    return 0;
   }
 
   // Debounce: cambiar estado solo si han pasado BTN_DEBOUNCE_MS desde el último cambio
@@ -2052,14 +2070,13 @@ void setup()
 #endif
   Serial.begin(SERIAL_BAUD);
   delay(1000); // Dar tiempo al transceptor USB-Serie para estabilizarse y no perder logs
-  last_activity_time = millis();
+  last_activity_us = esp_timer_get_time();
 
   pinMode(PIN_BTN_L, INPUT_PULLUP);
   pinMode(PIN_BTN_M, INPUT_PULLUP);
   pinMode(PIN_BTN_R, INPUT_PULLUP);
 #if defined(ESP32)
   pinMode(PIN_BTN_4, INPUT_PULLUP);
-  pinMode(PIN_BTN_RST, INPUT_PULLUP);
 #endif
 
 #if defined(ESP32)
@@ -2112,27 +2129,34 @@ void setup()
   Serial.println(F("Control nativo P1 cargado"));
 }
 
-// Tiempo de espera entre pasos de CPU para regular la velocidad de la emulación
-// 80 microsegundos sincroniza el reloj y el crecimiento con el tiempo real (1s real = 1s emulado)
-// y extiende el timeout nativo de inactividad de iconos a 4 segundos reales.
+// Tiempo entre ciclos de CPU y ticks del reloj interno, medidos con el contador monotónico.
 #define CPU_STEP_DELAY_US 80
+#define TAMA_SECOND_US 1000000ULL
 
 void loop()
 {
-  static int64_t last_sync_us = 0;
+  static int64_t last_clock_update_us = 0;
   static int64_t last_cpu_step_us = 0;
+  static uint64_t acc_us = 0;
+  static uint64_t cpu_acc_us = 0;
 
   int64_t now_us = esp_timer_get_time();
 
-  if (last_sync_us == 0) {
-    last_sync_us = now_us;
+  if (last_clock_update_us == 0) {
+    last_clock_update_us = now_us;
   }
   if (last_cpu_step_us == 0) {
     last_cpu_step_us = now_us;
   }
 
+  int64_t clock_elapsed_us = now_us - last_clock_update_us;
+  if (clock_elapsed_us > 0) {
+    acc_us += (uint64_t)clock_elapsed_us;
+    last_clock_update_us = now_us;
+  }
+
   // Control de inactividad para suspender la pantalla
-  if (!screen_sleeping && (millis() - last_activity_time >= SLEEP_TIMEOUT_MS)) {
+  if (!screen_sleeping && now_us - last_activity_us >= (int64_t)SLEEP_TIMEOUT_US) {
     go_to_sleep();
   }
 
@@ -2153,38 +2177,34 @@ void loop()
   // Alarma Casio del Pomodoro (no bloqueante)
   run_pomo_alarm();
 
-  // ------------------------------------------------------------------
-  // Anclaje al Reloj Hardware (Wall-Clock Synchronization):
-  // delta_us = now_us - last_sync_us
-  // ------------------------------------------------------------------
-  int64_t delta_us = now_us - last_sync_us;
-  if (delta_us >= 1000000LL) {
-    uint32_t seconds_to_add = (uint32_t)(delta_us / 1000000LL);
-    for (uint32_t s = 0; s < seconds_to_add; s++) {
-      tamalib_increment_second();
-      update_pomodoro_timer();
-      // Ciclos de CPU intercalados garantizados por cada segundo (200 pasos)
-      for (int step = 0; step < 200; step++) {
-        tamalib_mainloop_step_by_step();
-      }
-    }
-    last_sync_us += (int64_t)seconds_to_add * 1000000LL;
-#ifdef ENABLE_SERIAL_DEBUG_INPUT
-    Serial.println(F("Sincronización Wall-Clock de segundos aplicada"));
-#endif
-  }
-
-  // ------------------------------------------------------------------
-  // Procesamiento acumulado de pasos de CPU (Catch-up continuo)
-  // ------------------------------------------------------------------
-  now_us = esp_timer_get_time();
-  if (now_us - last_cpu_step_us >= CPU_STEP_DELAY_US) {
-    int64_t elapsed_us = now_us - last_cpu_step_us;
-    uint32_t steps = (uint32_t)(elapsed_us / CPU_STEP_DELAY_US);
-    for (uint32_t i = 0; i < steps; i++) {
+  // Aplicar cada tick completo y conservar el residuo exacto en microsegundos.
+  uint64_t seconds_to_add = acc_us / TAMA_SECOND_US;
+  acc_us %= TAMA_SECOND_US;
+  for (uint64_t s = 0; s < seconds_to_add; s++) {
+    tamalib_increment_second();
+    update_pomodoro_timer();
+    // Ciclos de CPU intercalados garantizados por cada segundo (200 pasos).
+    for (int step = 0; step < 200; step++) {
       tamalib_mainloop_step_by_step();
     }
-    last_cpu_step_us += (int64_t)steps * CPU_STEP_DELAY_US;
+  }
+#ifdef ENABLE_SERIAL_DEBUG_INPUT
+  if (seconds_to_add > 0) {
+    Serial.println(F("Sincronización Wall-Clock de segundos aplicada"));
+  }
+#endif
+
+  // Acumular ciclos de emulación sin perder fracciones de intervalo.
+  now_us = esp_timer_get_time();
+  int64_t cpu_elapsed_us = now_us - last_cpu_step_us;
+  if (cpu_elapsed_us > 0) {
+    cpu_acc_us += (uint64_t)cpu_elapsed_us;
+    last_cpu_step_us = now_us;
+  }
+  uint64_t steps = cpu_acc_us / CPU_STEP_DELAY_US;
+  cpu_acc_us %= CPU_STEP_DELAY_US;
+  for (uint64_t i = 0; i < steps; i++) {
+    tamalib_mainloop_step_by_step();
   }
 
   // Drenar cualquier tick pendiente restante
@@ -2193,58 +2213,25 @@ void loop()
   }
 
 #if defined(ESP32)
-  // ------------------------------------------------------------------
-  // Arquitectura de Burst Emulation (Light Sleep en ráfagas)
-  // ------------------------------------------------------------------
-  if (screen_sleeping && !pomo_alert_active && tamalib_get_pending_seconds() == 0) {
-    // 1. Configurar botones para despertar la CPU (GPIO Interrupts)
+  // Light sleep con GPIO de botones y timer hasta el siguiente segundo real.
+  if (screen_sleeping && !pomo_alert_active && !esp32_buzzer_active &&
+      tamalib_get_pending_seconds() == 0) {
     gpio_wakeup_enable((gpio_num_t)PIN_BTN_L, GPIO_INTR_LOW_LEVEL);
     gpio_wakeup_enable((gpio_num_t)PIN_BTN_M, GPIO_INTR_LOW_LEVEL);
     gpio_wakeup_enable((gpio_num_t)PIN_BTN_R, GPIO_INTR_LOW_LEVEL);
     gpio_wakeup_enable((gpio_num_t)PIN_BTN_4, GPIO_INTR_LOW_LEVEL);
-    gpio_wakeup_enable((gpio_num_t)PIN_BTN_RST, GPIO_INTR_LOW_LEVEL);
     esp_sleep_enable_gpio_wakeup();
 
-    // 2. Configurar despertador por temporizador (1 segundo = 1,000,000 microsegundos)
-    esp_sleep_enable_timer_wakeup(1000000ULL);
-
-    // 3. Almacenar la marca de tiempo exacta previa al sleep
-    int64_t pre_sleep_time = esp_timer_get_time();
-
-    // 4. Iniciar Light Sleep
-    esp_light_sleep_start();
-
-    // 5. Inmediatamente al despertar, calcular duración exacta dormida
-    int64_t post_sleep_time = esp_timer_get_time();
-    int64_t sleep_duration = post_sleep_time - pre_sleep_time;
-
-    // 6. Recuperar íntegramente los segundos transcurridos de forma síncrona
-    int64_t sleep_delta_us = post_sleep_time - last_sync_us;
-    if (sleep_delta_us >= 1000000LL) {
-      uint32_t sleep_seconds = (uint32_t)(sleep_delta_us / 1000000LL);
-      for (uint32_t s = 0; s < sleep_seconds; s++) {
-        tamalib_increment_second();
-        update_pomodoro_timer();
-        for (int step = 0; step < 200; step++) {
-          tamalib_mainloop_step_by_step();
-        }
-      }
-      last_sync_us += (int64_t)sleep_seconds * 1000000LL;
+    int64_t sleep_now_us = esp_timer_get_time();
+    int64_t elapsed_since_clock_update = sleep_now_us - last_clock_update_us;
+    uint64_t accumulated_us = acc_us;
+    if (elapsed_since_clock_update > 0) {
+      accumulated_us += (uint64_t)elapsed_since_clock_update;
     }
 
-    // 7. Recuperar ciclos de CPU de emulación equivalentes al tiempo dormido
-    int64_t sleep_cpu_elapsed = post_sleep_time - last_cpu_step_us;
-    if (sleep_cpu_elapsed >= CPU_STEP_DELAY_US) {
-      uint32_t steps = (uint32_t)(sleep_cpu_elapsed / CPU_STEP_DELAY_US);
-      for (uint32_t i = 0; i < steps; i++) {
-        tamalib_mainloop_step_by_step();
-      }
-      last_cpu_step_us += (int64_t)steps * CPU_STEP_DELAY_US;
-    }
-
-    // Drenar cualquier tick restante antes de salir
-    while (tamalib_get_pending_seconds() > 0) {
-      tamalib_mainloop_step_by_step();
+    if (accumulated_us < TAMA_SECOND_US) {
+      esp_sleep_enable_timer_wakeup(TAMA_SECOND_US - accumulated_us);
+      esp_light_sleep_start();
     }
   }
 #endif
