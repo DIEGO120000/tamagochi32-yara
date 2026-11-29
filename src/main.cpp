@@ -22,17 +22,21 @@
 #include <U8g2lib.h>
 #include <Wire.h>
 
-#include "tamalib.h"
-#include "hw.h"
 #include "bitmaps.h"
-#include "savestate.h"
+#include "tamagotchi_core.h"
 #include <EEPROM.h>
 
-#include "config_fix.h"
 #ifndef PROGMEM
 #define PROGMEM
 #endif
 #include "hpbd.h"
+
+#ifndef SERIAL_BAUD
+#define SERIAL_BAUD 74880
+#endif
+#ifndef BUTTON_VOLTAGE_LEVEL_PRESSED
+#define BUTTON_VOLTAGE_LEVEL_PRESSED LOW
+#endif
 
 #if defined(ESP32)
 #include "soc/soc_caps.h"
@@ -78,7 +82,15 @@ static char pomo_alert_msg2[40] = "";
 static unsigned long last_beep_time = 0;
 static uint8_t beep_substep = 0;
 
-#define EEPROM_MAX_SIZE (sizeof(SaveHeader) + sizeof(cpu_state_t) + 0x140) // 0x140 is MEMORY_SIZE
+#define EEPROM_MAX_SIZE POMODORO_EEPROM_OFFSET
+#define EEPROM_TOTAL_SIZE (2 * POMODORO_EEPROM_OFFSET + 16)
+#define LCD_WIDTH 32
+#define LCD_HEIGHT 16
+
+static_assert(sizeof(tamagotchi_core::NativeTamaState) <= POMODORO_EEPROM_OFFSET,
+              "Native state must not overlap Pomodoro EEPROM data");
+static_assert(EEPROM_TOTAL_SIZE >= POMODORO_EEPROM_OFFSET + 10,
+              "EEPROM emulation must retain the complete Pomodoro record");
 
 void savePomodoroConfig(uint8_t work, uint8_t s_break, uint8_t l_break);
 bool loadPomodoroConfig(uint8_t &work, uint8_t &s_break, uint8_t &l_break);
@@ -118,19 +130,18 @@ static unsigned long battery_screen_start_time = 0;
 static int battery_current_pct = 0;
 static float battery_current_voltage = 0.0f;
 
-static cpu_state_t cpuState;
 static unsigned long lastSaveTimestamp = 0;
+static uint8_t matrix_buffer[LCD_HEIGHT][LCD_WIDTH / 8] = {{0}};
+static bool icon_buffer[8] = {false};
+static bool eepromReady = false;
+
+static void saveNativeState();
+static bool loadNativeState();
 
 void wake_up_screen();
 void go_to_sleep();
 void measure_battery();
 
-
-enum EstadoTamagotchi {
-  CONFIGURACION,
-  JUEGO
-};
-static EstadoTamagotchi estadoActual = CONFIGURACION;
 
 #if defined(ESP32)
 // Pinout for ESP32-C6 Super Mini
@@ -723,7 +734,7 @@ void wake_up_screen() {
 void go_to_sleep() {
   if (!screen_sleeping) {
 #ifdef ENABLE_AUTO_SAVE_STATUS
-    saveStateToEEPROM(&cpuState);
+    saveNativeState();
     savePomodoroState();
 #endif
     screen_sleeping = true;
@@ -733,6 +744,7 @@ void go_to_sleep() {
     Serial.println(F("[SleepMode] Pantalla apagada por inactividad (Sleep)"));
   }
 }
+#if 0 // Legacy TamaLIB input callbacks retained only as historical reference.
 static timestamp_t hal_get_timestamp(void);
 
 
@@ -1696,6 +1708,7 @@ static hal_t hal = {
     .play_frequency = &hal_play_frequency,
     .handler = &hal_handler,
 };
+#endif
 
 void drawTriangle(uint8_t x, uint8_t y)
 {
@@ -1920,6 +1933,61 @@ void displayTama()
     return;
   }
 
+  uint8_t nativeIcons[8];
+  tamagotchi_core::render(matrix_buffer, nativeIcons);
+  for (uint8_t i = 0; i < 8; ++i) icon_buffer[i] = nativeIcons[i] != 0;
+
+  const tamagotchi_core::View nativeView = tamagotchi_core::view();
+  if (nativeView != tamagotchi_core::VIEW_PET) {
+    display.firstPage();
+    do {
+      display.setFont(u8g2_font_helvB10_tf);
+      if (nativeView == tamagotchi_core::VIEW_CLOCK) {
+        display.drawStr(15, 16, "SET CLOCK");
+        char clockText[12];
+        sprintf(clockText, "%02u:%02u", tamagotchi_core::state().clockHour,
+                tamagotchi_core::state().clockMinute);
+        display.setFont(u8g2_font_inb21_mf);
+        display.drawStr(34, 43, clockText);
+        display.setFont(u8g2_font_5x7_tf);
+        display.drawStr(3, 60, "R:+hour  B:+min  L:confirm");
+      } else if (nativeView == tamagotchi_core::VIEW_FOOD) {
+        display.drawStr(18, 19, "FOOD");
+        display.setFont(u8g2_font_helvB10_tf);
+        display.drawStr(25, 42, tamagotchi_core::state().foodSelection ? "SNACK" : "MEAL");
+        display.setFont(u8g2_font_5x7_tf);
+        display.drawStr(8, 60, "R:choose  B:feed  L:back");
+      } else if (nativeView == tamagotchi_core::VIEW_GAME) {
+        char roundText[20];
+        sprintf(roundText, "ROUND %u / 5", static_cast<unsigned>(tamagotchi_core::state().gameRounds + 1));
+        display.drawStr(14, 18, roundText);
+        display.setFont(u8g2_font_helvB10_tf);
+        display.drawStr(30, 42, "GUESS");
+        display.setFont(u8g2_font_5x7_tf);
+        display.drawStr(5, 59, "L:LEFT        R:RIGHT");
+      } else if (nativeView == tamagotchi_core::VIEW_STATS) {
+        char statsText[28];
+        display.drawStr(23, 12, "STATUS");
+        display.setFont(u8g2_font_5x7_tf);
+        sprintf(statsText, "Age %lu days %lu h", static_cast<unsigned long>(tamagotchi_core::state().totalSeconds / 86400UL),
+                static_cast<unsigned long>((tamagotchi_core::state().totalSeconds / 3600UL) % 24));
+        display.drawStr(8, 27, statsText);
+        sprintf(statsText, "Weight %u  Discipline %u", tamagotchi_core::state().weight,
+                tamagotchi_core::state().discipline);
+        display.drawStr(8, 38, statsText);
+        sprintf(statsText, "Hunger %u  Happy %u", tamagotchi_core::state().hunger,
+                tamagotchi_core::state().happiness);
+        display.drawStr(8, 49, statsText);
+        display.drawStr(8, 60, "B:next  L:back");
+      } else {
+        display.drawStr(38, 25, "RIP");
+        display.setFont(u8g2_font_5x7_tf);
+        display.drawStr(24, 43, "TAMAGOTCHI DIED");
+      }
+    } while (display.nextPage());
+    return;
+  }
+
   uint8_t j;
   display.firstPage();
 #ifdef U8G2_LAYOUT_ROTATE_180
@@ -1980,38 +2048,8 @@ void displayTama()
 #ifdef ENABLE_DUMP_STATE_TO_SERIAL_WHEN_START
 void dumpStateToSerial()
 {
-  uint16_t i, count = 0;
-  char tmp[10];
-  cpu_get_state(&cpuState);
-  u4_t *memTemp = cpuState.memory;
-  uint8_t *cpuS = (uint8_t *)&cpuState;
-
-  Serial.println("");
-  Serial.println("static const uint8_t hardcodedState[] PROGMEM = {");
-  for (i = 0; i < sizeof(cpu_state_t); i++, count++)
-  {
-    sprintf(tmp, "0x%02X,", cpuS[i]);
-    Serial.print(tmp);
-    if ((count % 16) == 15)
-      Serial.println("");
-  }
-  for (i = 0; i < MEMORY_SIZE; i++, count++)
-  {
-    sprintf(tmp, "0x%02X,", memTemp[i]);
-    Serial.print(tmp);
-    if ((count % 16) == 15)
-      Serial.println("");
-  }
-  Serial.println("};");
-  /*
-    Serial.println("");
-    Serial.println("static const uint8_t bitmaps[] PROGMEM = {");
-    for(i=0;i<144;i++) {
-      sprintf(tmp, "0x%02X,", bitmaps_raw[i]);
-      Serial.print(tmp);
-      if ((i % 18)==17) Serial.println("");
-    }
-    Serial.println("};");  */
+  Serial.print(F("Native state: "));
+  Serial.println(tamagotchi_core::stageName());
 }
 #endif
 
@@ -2031,6 +2069,7 @@ uint8_t reverseBits(uint8_t num)
 
 
 
+#if 0 // Previous CPU-emulator setup and loop.
 void setup()
 {
 #if defined(ESP32)
@@ -2255,4 +2294,235 @@ void loop()
     savePomodoroState();
   }
 #endif
+}
+#endif
+
+static void saveNativeState()
+{
+  if (!eepromReady) return;
+  const tamagotchi_core::NativeTamaState saved = tamagotchi_core::snapshot();
+  EEPROM.put(0, saved);
+  EEPROM.commit();
+}
+
+static bool loadNativeState()
+{
+  if (!eepromReady) return false;
+  tamagotchi_core::NativeTamaState saved;
+  EEPROM.get(0, saved);
+  return tamagotchi_core::restore(saved);
+}
+
+static void processNativeButtons()
+{
+  static const uint8_t pins[4] = {PIN_BTN_L, PIN_BTN_M, PIN_BTN_R, PIN_BTN_4};
+  static bool rawLast[4] = {false, false, false, false};
+  static bool stable[4] = {false, false, false, false};
+  static bool stableLast[4] = {false, false, false, false};
+  static unsigned long changedAt[4] = {0, 0, 0, 0};
+  bool pressed[4] = {false, false, false, false};
+  const unsigned long now = millis();
+
+  for (uint8_t i = 0; i < 4; ++i) {
+    const bool raw = digitalRead(pins[i]) == BUTTON_VOLTAGE_LEVEL_PRESSED;
+    if (raw != rawLast[i]) {
+      rawLast[i] = raw;
+      changedAt[i] = now;
+    }
+    if (now - changedAt[i] >= 50) stable[i] = rawLast[i];
+    pressed[i] = stable[i] && !stableLast[i];
+    stableLast[i] = stable[i];
+  }
+
+  if (stable[2] && stable[3]) {
+    if (!battery_screen_active) {
+      measure_battery();
+      battery_screen_active = true;
+      battery_screen_start_time = now;
+      displayTama();
+    }
+    return;
+  }
+
+  const bool anyPressed = pressed[0] || pressed[1] || pressed[2] || pressed[3];
+  if (!anyPressed) return;
+  if (screen_sleeping) wake_up_screen();
+  else last_activity_time = now;
+
+  if (pomo_alert_active) {
+    pomo_alert_active = false;
+    esp32_noTone(PIN_BUZZER, TONE_CHANNEL);
+    displayTama();
+    return;
+  }
+
+  if (pressed[3]) {
+    if (pomodoro_screen_active) {
+      pomodoro_screen_active = false;
+    } else {
+      pomodoro_screen_active = true;
+      if (!pomo_configured) {
+        pomo_temp_work = 25;
+        pomo_temp_short = 5;
+        pomo_temp_long = 15;
+        pomo_screen_state = POMO_CONF_WORK;
+      } else {
+        pomo_screen_state = POMO_MAIN;
+      }
+    }
+    displayTama();
+    return;
+  }
+
+  if (pomodoro_screen_active) {
+    if (pomo_screen_state == POMO_CONF_WORK) {
+      if (pressed[2]) pomo_temp_work = pomo_temp_work >= 59 ? 1 : pomo_temp_work + 1;
+      if (pressed[1]) pomo_temp_work = pomo_temp_work <= 1 ? 59 : pomo_temp_work - 1;
+      if (pressed[0]) pomo_screen_state = POMO_CONF_SHORT;
+    } else if (pomo_screen_state == POMO_CONF_SHORT) {
+      if (pressed[2]) pomo_temp_short = pomo_temp_short >= 59 ? 1 : pomo_temp_short + 1;
+      if (pressed[1]) pomo_temp_short = pomo_temp_short <= 1 ? 59 : pomo_temp_short - 1;
+      if (pressed[0]) pomo_screen_state = POMO_CONF_LONG;
+    } else if (pomo_screen_state == POMO_CONF_LONG) {
+      if (pressed[2]) pomo_temp_long = pomo_temp_long >= 59 ? 1 : pomo_temp_long + 1;
+      if (pressed[1]) pomo_temp_long = pomo_temp_long <= 1 ? 59 : pomo_temp_long - 1;
+      if (pressed[0]) {
+        pomo_work_time = pomo_temp_work;
+        pomo_short_break = pomo_temp_short;
+        pomo_long_break = pomo_temp_long;
+        pomo_configured = true;
+        savePomodoroConfig(pomo_work_time, pomo_short_break, pomo_long_break);
+        pomo_phase = 0;
+        pomo_seconds_left = get_pomo_phase_duration_seconds(0);
+        pomo_active = false;
+        savePomodoroState();
+        pomo_screen_state = POMO_MAIN;
+      }
+    } else {
+      if (pressed[1]) {
+        pomo_active = !pomo_active;
+        savePomodoroState();
+      }
+      if (pressed[0]) {
+        pomo_temp_work = pomo_work_time;
+        pomo_temp_short = pomo_short_break;
+        pomo_temp_long = pomo_long_break;
+        pomo_screen_state = POMO_CONF_WORK;
+      }
+    }
+    displayTama();
+    return;
+  }
+
+  if (tamagotchi_core::view() == tamagotchi_core::VIEW_CLOCK) {
+    if (pressed[2]) tamagotchi_core::adjustClockHour();
+    if (pressed[1]) tamagotchi_core::adjustClockMinute();
+    if (pressed[0]) {
+      tamagotchi_core::confirmClock();
+      saveNativeState();
+    }
+  } else if (tamagotchi_core::view() == tamagotchi_core::VIEW_GAME) {
+    if (pressed[0]) tamagotchi_core::input(tamagotchi_core::INPUT_CANCEL);
+    if (pressed[2]) tamagotchi_core::input(tamagotchi_core::INPUT_NAVIGATE);
+  } else {
+    if (pressed[2]) tamagotchi_core::input(tamagotchi_core::INPUT_NAVIGATE);
+    if (pressed[1]) tamagotchi_core::input(tamagotchi_core::INPUT_CONFIRM);
+    if (pressed[0]) tamagotchi_core::input(tamagotchi_core::INPUT_CANCEL);
+  }
+
+  uint16_t frequency = 0;
+  uint16_t duration = 0;
+  if (tamagotchi_core::consumeSoundEvent(frequency, duration)) {
+    esp32_tone(PIN_BUZZER, frequency, duration, TONE_CHANNEL);
+  }
+  saveNativeState();
+  displayTama();
+}
+
+void setup()
+{
+#if defined(ESP32)
+  setCpuFrequencyMhz(96);
+#if SOC_WIFI_SUPPORTED
+  WiFi.mode(WIFI_OFF);
+#endif
+  btStop();
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+  gpio_reset_pin((gpio_num_t)PIN_BATTERY);
+  gpio_set_direction((gpio_num_t)PIN_BATTERY, GPIO_MODE_INPUT);
+  gpio_set_pull_mode((gpio_num_t)PIN_BATTERY, GPIO_FLOATING);
+#endif
+  Serial.begin(SERIAL_BAUD);
+  delay(1000);
+  last_activity_time = millis();
+
+  pinMode(PIN_BTN_L, INPUT_PULLUP);
+  pinMode(PIN_BTN_M, INPUT_PULLUP);
+  pinMode(PIN_BTN_R, INPUT_PULLUP);
+#if defined(ESP32)
+  pinMode(PIN_BTN_4, INPUT_PULLUP);
+  pinMode(PIN_BTN_RST, INPUT_PULLUP);
+  Wire.begin(PIN_SDA, PIN_SCL);
+#endif
+
+  if (!display.begin()) {
+    Serial.println(F("Error: Pantalla no detectada. Continuando sin video..."));
+    display_enabled = false;
+  } else {
+    display_enabled = true;
+  }
+
+  EEPROM.begin(EEPROM_TOTAL_SIZE);
+  eepromReady = true;
+  tamagotchi_core::reset();
+  if (!loadNativeState()) {
+    Serial.println(F("No native save found; starting clock setup."));
+  } else {
+    Serial.println(F("Native Tamagotchi state restored."));
+  }
+
+  pomo_configured = loadPomodoroConfig(pomo_work_time, pomo_short_break, pomo_long_break);
+  if (pomo_configured) loadPomodoroState();
+  displayTama();
+}
+
+void loop()
+{
+  static uint32_t lastTickMs = 0;
+  static unsigned long lastDisplayMs = 0;
+  const uint32_t now = millis();
+  if (lastTickMs == 0) lastTickMs = now;
+
+  processNativeButtons();
+  run_pomo_alarm();
+
+  const uint32_t elapsedSeconds = (now - lastTickMs) / 1000UL;
+  if (elapsedSeconds > 0) {
+    lastTickMs += elapsedSeconds * 1000UL;
+    const bool changed = tamagotchi_core::tick(elapsedSeconds);
+    for (uint32_t i = 0; i < elapsedSeconds; ++i) update_pomodoro_timer();
+    if (changed || tamagotchi_core::state().stage == tamagotchi_core::STAGE_EGG) displayTama();
+  }
+
+  if (!screen_sleeping && now - last_activity_time >= SLEEP_TIMEOUT_MS) go_to_sleep();
+  if (battery_screen_active) {
+    if (now - battery_screen_start_time >= 3500) {
+      battery_screen_active = false;
+      displayTama();
+    } else if (now - lastDisplayMs >= 500) {
+      lastDisplayMs = now;
+      measure_battery();
+      displayTama();
+    }
+  }
+
+#ifdef ENABLE_AUTO_SAVE_STATUS
+  if (now - lastSaveTimestamp >= AUTO_SAVE_MINUTES * 60UL * 1000UL) {
+    lastSaveTimestamp = now;
+    saveNativeState();
+    savePomodoroState();
+  }
+#endif
+  delay(5);
 }
